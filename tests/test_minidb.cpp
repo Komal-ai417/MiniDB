@@ -1,4 +1,10 @@
 #include "MiniDB.h"
+#include <filesystem>
+#include <stdexcept>
+#ifdef __linux__
+#include <csignal>
+#include <sys/resource.h>
+#endif
 #include <iostream>
 #include <cassert>
 #include <fstream>
@@ -79,6 +85,54 @@ void test_compaction() {
         assert(!db.Get("c1").has_value()); // c1 was deleted
     }
     std::cout << "[PASS] Log Compaction\n";
+}
+
+void test_compaction_failure() {
+    const std::string path = "test_compact_failure.log";
+    const auto backup = path + ".bak";
+    std::remove(path.c_str());
+    {
+        MiniDB db(path);
+        if (!db.Put("a", "before")) throw std::runtime_error("setup write failed");
+
+#ifdef __linux__
+        // Force a short output without filling the disk. Restore process state
+        // before checking the result or writing any test diagnostics.
+        struct rlimit saved{};
+        if (getrlimit(RLIMIT_FSIZE, &saved) != 0) throw std::runtime_error("getrlimit failed");
+        auto limited = saved;
+        limited.rlim_cur = 8;
+        const auto handler = std::signal(SIGXFSZ, SIG_IGN);
+        if (handler == SIG_ERR) throw std::runtime_error("signal setup failed");
+        if (setrlimit(RLIMIT_FSIZE, &limited) != 0) {
+            std::signal(SIGXFSZ, handler);
+            throw std::runtime_error("setrlimit failed");
+        }
+        const bool published = db.Compact();
+        const int restored = setrlimit(RLIMIT_FSIZE, &saved);
+        std::signal(SIGXFSZ, handler);
+        if (restored != 0 || published || db.Get("a") != "before")
+            throw std::runtime_error("short compaction output replaced the original log");
+#endif
+
+        // A non-empty directory prevents replacing the backup on all platforms.
+        if (!std::filesystem::create_directory(backup))
+            throw std::runtime_error("could not set up backup obstacle");
+        std::ofstream(backup + "/keep") << "preserve";
+        const bool compacted = db.Compact();
+        std::filesystem::remove(backup + "/keep");
+        std::filesystem::remove(backup);
+        if (compacted || db.Get("a") != "before" || !db.Put("b", "after"))
+            throw std::runtime_error("failed compaction left the database unusable");
+        if (!db.Compact()) throw std::runtime_error("compaction retry failed");
+    }
+    {
+        MiniDB db(path);
+        if (db.Get("a") != "before" || db.Get("b") != "after")
+            throw std::runtime_error("data lost across compaction retry");
+    }
+    std::remove(path.c_str());
+    std::cout << "[PASS] Failed compaction, retry and reopen\n";
 }
 
 void test_variable_data() {
@@ -236,6 +290,7 @@ int main() {
         test_crud();
         test_recovery();
         test_compaction();
+        test_compaction_failure();
         test_variable_data();
         test_edge_cases();
         test_torn_write_recovery();

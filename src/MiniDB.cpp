@@ -342,75 +342,87 @@ bool MiniDB::Recover() {
 }
 
 bool MiniDB::Compact() {
-    std::string compact_file_path = db_path_ + ".compact";
+    // Opening the staging file truncates it. Serialize that step too.
+    std::unique_lock<std::shared_mutex> lock(db_mutex_);
+    if (!data_file_.is_open()) return false;
+
+    const std::string compact_file_path = db_path_ + ".compact";
+    const std::string backup_path = db_path_ + ".bak";
     std::unordered_map<std::string, std::streampos> temp_key_dir;
 
+    // Only reuse an ordinary, unaliased staging file left by an earlier attempt.
+    std::error_code ec;
+    const auto stage = std::filesystem::symlink_status(compact_file_path, ec);
+    if (stage.type() != std::filesystem::file_type::not_found &&
+        (ec || !std::filesystem::is_regular_file(stage) ||
+         std::filesystem::hard_link_count(compact_file_path, ec) != 1 || ec)) {
+        return false;
+    }
     std::ofstream compact_file(compact_file_path, std::ios::out | std::ios::binary);
-    if (!compact_file.is_open()) return false;
-
-    std::unique_lock<std::shared_mutex> lock(db_mutex_);
+    if (!compact_file) return false;
 
     for (const auto& pair : key_dir_) {
         const std::string& key = pair.first;
-        std::streampos old_offset = pair.second;
-
-        data_file_.clear();
-        data_file_.seekg(old_offset, std::ios::beg);
-
+        const auto old_offset = static_cast<uint64_t>(pair.second);
         RecordHeader header;
-        data_file_.read(reinterpret_cast<char*>(&header), sizeof(RecordHeader));
-        
-        size_t var_len = header.key_len + header.val_len;
-        if (write_buffer_.size() < var_len) {
-            write_buffer_.resize(var_len);
+        if (!PRead(&header, sizeof(header), old_offset) || header.magic != MAGIC_BYTES ||
+            header.tombstone != 0 || header.key_len != key.size() ||
+            header.val_len > 128 * 1024 * 1024) {
+            return false;
         }
-        data_file_.read(write_buffer_.data(), var_len);
-        
-        std::streampos new_offset = compact_file.tellp();
-        
-        compact_file.write(reinterpret_cast<const char*>(&header), sizeof(RecordHeader));
-        compact_file.write(write_buffer_.data(), var_len);
-        
+
+        const size_t var_len = key.size() + header.val_len;
+        if (write_buffer_.size() < var_len) write_buffer_.resize(var_len);
+        if (var_len && !PRead(write_buffer_.data(), var_len, old_offset + sizeof(header))) {
+            return false;
+        }
+        if (!key.empty() && std::memcmp(write_buffer_.data(), key.data(), key.size()) != 0) {
+            return false;
+        }
+
+        const auto new_offset = compact_file.tellp();
+        if (new_offset == std::streampos(-1)) return false;
+        compact_file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        if (var_len) compact_file.write(write_buffer_.data(), var_len);
+        if (!compact_file) return false;
         temp_key_dir[key] = new_offset;
     }
 
-    compact_file.flush();
+    // Buffered errors (including a full disk) may first appear on close.
     compact_file.close();
+    if (!compact_file) return false;
+
+    const auto backup = std::filesystem::symlink_status(backup_path, ec);
+    if (backup.type() != std::filesystem::file_type::not_found &&
+        (ec || !std::filesystem::is_regular_file(backup) ||
+         std::remove(backup_path.c_str()) != 0)) {
+        return false;
+    }
+
+    const auto reopen = [this]() {
+        data_file_.clear();
+        data_file_.open(db_path_, std::ios::in | std::ios::out | std::ios::binary | std::ios::app);
+        if (!data_file_.is_open()) return false;
+        if (OpenReadHandle()) return true;
+        data_file_.close();
+        return false;
+    };
+
+    // Windows requires both handles to be closed before renaming.
     data_file_.close();
-    
     CloseReadHandle();
-
-    // More robust atomic rename simulation utilizing backup tracking
-    std::string backup_path = db_path_ + ".bak";
-    std::remove(backup_path.c_str());
-    
-    // Rename current to backup
     if (std::rename(db_path_.c_str(), backup_path.c_str()) != 0) {
-        return false; // Backup failed, abort
+        reopen();
+        return false;
     }
-
-    // Rename compact to current
     if (std::rename(compact_file_path.c_str(), db_path_.c_str()) != 0) {
-        // Renaming failed, attempting rollback
-        std::rename(backup_path.c_str(), db_path_.c_str());
+        if (std::rename(backup_path.c_str(), db_path_.c_str()) == 0) reopen();
         return false;
     }
 
-    // Fully succeeded, remove safety backup
-    std::remove(backup_path.c_str());
-
-    // Reopen data file
-    data_file_.open(db_path_, std::ios::in | std::ios::out | std::ios::binary | std::ios::app);
-    if (!data_file_.is_open()) {
-        return false; // Critical failure
-    }
-
-    if (!OpenReadHandle()) {
-        return false;
-    }
-
+    if (!reopen()) return false;  // Keep the backup if reopening failed.
     key_dir_ = std::move(temp_key_dir);
-
+    std::remove(backup_path.c_str());
     return true;
 }
 
