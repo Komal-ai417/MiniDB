@@ -3,6 +3,8 @@
 #include <cassert>
 #include <fstream>
 #include <cstdio>
+#include <filesystem>
+#include <stdexcept>
 
 using namespace minidb;
 
@@ -201,6 +203,34 @@ void test_torn_write_recovery() {
     std::cout << "[PASS] Torn write recovery & auto-truncation\n";
 }
 
+void test_incomplete_value_recovery() {
+    const std::string path = "test_partial_value.log";
+    std::remove(path.c_str());
+    size_t prefix_size;
+    {
+        MiniDB db(path);
+        if (!db.Put("key", "previous")) throw std::runtime_error("initial put failed");
+        prefix_size = get_file_size(path);
+        if (!db.Put("key", "replacement")) throw std::runtime_error("update failed");
+    }
+
+    // Leave an intact header and key but only part of the replacement value.
+    std::filesystem::resize_file(path, get_file_size(path) - 3);
+    {
+        MiniDB db(path);
+        if (get_file_size(path) != prefix_size || db.Get("key") != "previous")
+            throw std::runtime_error("partial update displaced the previous value");
+        if (!db.Put("later", "survives")) throw std::runtime_error("append failed");
+    }
+    {
+        MiniDB db(path);
+        if (db.Get("key") != "previous" || db.Get("later") != "survives")
+            throw std::runtime_error("records missing after second recovery");
+    }
+    std::remove(path.c_str());
+    std::cout << "[PASS] Incomplete replacement value and subsequent append\n";
+}
+
 void test_concurrent_compact_read() {
     std::remove("test_conc_compact.log");
     {
@@ -239,6 +269,7 @@ int main() {
         test_variable_data();
         test_edge_cases();
         test_torn_write_recovery();
+        test_incomplete_value_recovery();
         test_concurrent_compact_read();
         std::cout << "\nAll test cases passed successfully.\n";
     } catch(const std::exception& e) {
