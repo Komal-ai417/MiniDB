@@ -6,6 +6,7 @@
 #include <vector>
 #include <array>
 #include <filesystem>
+#include <stdexcept>
 
 namespace minidb {
 
@@ -274,41 +275,49 @@ std::optional<std::string> MiniDB::Get(std::string_view key) {
 bool MiniDB::Recover() {
     std::unique_lock<std::shared_mutex> lock(db_mutex_);
     data_file_.clear();
+    // A successful seek can land past EOF. Bound each record against the
+    // original log size before allowing it to replace an older index entry.
+    data_file_.seekg(0, std::ios::end);
+    const std::streamoff log_size = data_file_.tellg();
     data_file_.seekg(0, std::ios::beg);
+    if (log_size < 0 || !data_file_) {
+        throw std::runtime_error("Cannot determine database size: " + db_path_);
+    }
 
     key_dir_.clear();
     bool all_good = true;
-
-    while (true) {
-        std::streampos current_offset = data_file_.tellg();
-        RecordHeader header;
-        
-        if (data_file_.peek() == EOF) break;
-        if (!data_file_.read(reinterpret_cast<char*>(&header), sizeof(RecordHeader))) {
-            // Torn write: incomplete header — truncate at this offset
+    constexpr auto header_size = static_cast<std::streamoff>(sizeof(RecordHeader));
+    std::streamoff current_offset = 0;
+    while (current_offset < log_size) {
+        const auto remaining = log_size - current_offset;
+        if (remaining < header_size) {
             all_good = false;
-            TruncateAt(static_cast<std::streamoff>(current_offset));
             break;
+        }
+
+        RecordHeader header;
+        if (!data_file_.read(reinterpret_cast<char*>(&header), sizeof(RecordHeader))) {
+            throw std::runtime_error("Failed to read record header: " + db_path_);
         }
 
         if (header.magic != MAGIC_BYTES) {
             all_good = false;
-            TruncateAt(static_cast<std::streamoff>(current_offset));
             break;
         }
         if (header.key_len > 1024 * 1024 || header.val_len > 128 * 1024 * 1024) { 
             all_good = false;
-            TruncateAt(static_cast<std::streamoff>(current_offset));
             break;
         }
 
-        // Fast Startup Recovery: Only read the key, skip the value
-        std::string read_key;
-        read_key.resize(header.key_len);
-        if (!data_file_.read(&read_key[0], header.key_len)) {
+        const auto payload_size = static_cast<std::streamoff>(header.key_len) + header.val_len;
+        if (payload_size > remaining - header_size) {
             all_good = false;
-            TruncateAt(static_cast<std::streamoff>(current_offset));
             break;
+        }
+
+        std::string read_key(header.key_len, '\0');
+        if (!data_file_.read(read_key.data(), header.key_len)) {
+            throw std::runtime_error("Failed to read record key: " + db_path_);
         }
 
         // Validate Header CRC
@@ -318,16 +327,13 @@ bool MiniDB::Recover() {
 
         if (crc != header.header_crc) {
             all_good = false;
-            TruncateAt(static_cast<std::streamoff>(current_offset));
             break;
         }
 
-        // Skip value bytes on disk! HUGE speedup.
+        // Continue to skip values. Get() verifies their CRC on demand.
         data_file_.seekg(header.val_len, std::ios::cur);
-        if (data_file_.fail()) {
-            all_good = false;
-            TruncateAt(static_cast<std::streamoff>(current_offset));
-            break;
+        if (!data_file_) {
+            throw std::runtime_error("Failed to skip record value: " + db_path_);
         }
 
         if (header.tombstone == 1) {
@@ -335,9 +341,12 @@ bool MiniDB::Recover() {
         } else {
             key_dir_[read_key] = current_offset;
         }
+        current_offset += header_size + payload_size;
     }
-    
-    data_file_.clear();
+
+    if (!all_good && !TruncateAt(current_offset)) {
+        throw std::runtime_error("Cannot repair incomplete log: " + db_path_);
+    }
     return all_good;
 }
 
@@ -415,9 +424,8 @@ bool MiniDB::Compact() {
 }
 
 bool MiniDB::TruncateAt(std::streamoff offset) {
-    // Close streams before truncation
+    // Recovery runs before the constructor opens the positional read handle.
     data_file_.close();
-    CloseReadHandle();
 
     std::error_code ec;
     std::filesystem::resize_file(db_path_, static_cast<std::uintmax_t>(offset), ec);
@@ -427,12 +435,8 @@ bool MiniDB::TruncateAt(std::streamoff offset) {
         std::cerr << "Recovery: Truncated corrupted trailing bytes at offset " << offset << "\n";
     }
 
-    // Reopen streams
     data_file_.open(db_path_, std::ios::in | std::ios::out | std::ios::binary | std::ios::app);
-    
-    OpenReadHandle();
-
-    return !ec;
+    return !ec && data_file_.is_open();
 }
 
 } // namespace minidb
