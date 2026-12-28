@@ -9,6 +9,11 @@
 
 namespace minidb {
 
+namespace {
+constexpr size_t kMaxKeySize = 1024 * 1024;
+constexpr size_t kMaxValueSize = 128 * 1024 * 1024;
+} // namespace
+
 MiniDB::MiniDB(const std::string& db_path) : db_path_(db_path) {
     // Check if main file is missing but a backup exists (crash during Compact)
     std::string backup_path = db_path_ + ".bak";
@@ -170,6 +175,10 @@ bool MiniDB::Sync() {
 }
 
 bool MiniDB::AppendRecord(std::string_view key, std::string_view value, bool is_tombstone, bool sync, std::streampos& out_offset) {
+    // Recovery stops at an oversized record. Reject it before narrowing the
+    // lengths or writing anything that would hide subsequent valid records.
+    if (key.size() > kMaxKeySize || value.size() > kMaxValueSize) return false;
+
     // Prepare payload
     uint64_t timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::system_clock::now().time_since_epoch())
@@ -192,8 +201,8 @@ bool MiniDB::AppendRecord(std::string_view key, std::string_view value, bool is_
     header->val_len = val_len;
 
     char* data_ptr = write_buffer_.data() + sizeof(RecordHeader);
-    std::memcpy(data_ptr, key.data(), key_len);
-    std::memcpy(data_ptr + key_len, value.data(), val_len);
+    if (key_len) std::memcpy(data_ptr, key.data(), key_len);
+    if (val_len) std::memcpy(data_ptr + key_len, value.data(), val_len);
 
     // Calculate value CRC
     header->value_crc = CalculateCRC32(reinterpret_cast<const uint8_t*>(value.data()), val_len);
@@ -255,7 +264,7 @@ std::optional<std::string> MiniDB::Get(std::string_view key) {
     RecordHeader header;
     if (!PRead(&header, sizeof(RecordHeader), offset)) return std::nullopt;
     if (header.magic != MAGIC_BYTES) return std::nullopt;
-    if (header.key_len > 1024 * 1024 || header.val_len > 128 * 1024 * 1024) return std::nullopt;
+    if (header.key_len > kMaxKeySize || header.val_len > kMaxValueSize) return std::nullopt;
 
     // Read value (skip past header + key)
     uint64_t value_offset = offset + sizeof(RecordHeader) + header.key_len;
@@ -296,7 +305,7 @@ bool MiniDB::Recover() {
             TruncateAt(static_cast<std::streamoff>(current_offset));
             break;
         }
-        if (header.key_len > 1024 * 1024 || header.val_len > 128 * 1024 * 1024) { 
+        if (header.key_len > kMaxKeySize || header.val_len > kMaxValueSize) {
             all_good = false;
             TruncateAt(static_cast<std::streamoff>(current_offset));
             break;
