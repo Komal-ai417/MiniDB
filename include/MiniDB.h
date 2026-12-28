@@ -35,7 +35,7 @@ public:
 
     /**
      * @brief Inserts or updates a key-value pair in the database.
-     * @param key The key to insert.
+     * @param key The key to insert (at most 1 MiB).
      * @param value The value associated with the key.
      * @param sync If true, forces OS flush to disk.
      * @return True if successful, false otherwise.

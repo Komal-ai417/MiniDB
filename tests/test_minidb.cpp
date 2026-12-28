@@ -2,6 +2,7 @@
 #include <iostream>
 #include <cassert>
 #include <fstream>
+#include <stdexcept>
 #include <cstdio>
 
 using namespace minidb;
@@ -34,6 +35,29 @@ void test_crud() {
         assert(!db.Delete("key1")); // Double delete
     }
     std::cout << "[PASS] CRUD operations\n";
+}
+
+void test_record_size_limits() {
+    const std::string path = "test_limits.log";
+    std::remove(path.c_str());
+    const std::string max_key(1024 * 1024, 'k');
+    {
+        MiniDB db(path);
+        if (!db.Put({}, {}) || db.Get({}) != "")
+            throw std::runtime_error("default-constructed empty views rejected");
+        if (!db.Put(max_key, "at limit")) throw std::runtime_error("maximum key rejected");
+        const auto before = get_file_size(path);
+        if (db.Put(max_key + "x", "too long") || get_file_size(path) != before)
+            throw std::runtime_error("oversized key was accepted or changed the log");
+        if (!db.Put("later", "ok")) throw std::runtime_error("subsequent put failed");
+    }
+    {
+        MiniDB db(path);
+        if (db.Get(max_key) != "at limit" || db.Get("later") != "ok")
+            throw std::runtime_error("valid data lost across reopen");
+    }
+    std::remove(path.c_str());
+    std::cout << "[PASS] Record size limits and reopen\n";
 }
 
 void test_recovery() {
@@ -234,6 +258,7 @@ void test_concurrent_compact_read() {
 int main() {
     try {
         test_crud();
+        test_record_size_limits();
         test_recovery();
         test_compaction();
         test_variable_data();
